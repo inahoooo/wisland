@@ -68,17 +68,22 @@ def _G():
     return G
 
 
-def autostart_enabled() -> bool:
+def _registered_autostart() -> str:
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
-            winreg.QueryValueEx(k, "wisland")
-            return True
+            return winreg.QueryValueEx(k, "wisland")[0]
     except OSError:
-        return False
+        return ""
+
+
+def autostart_enabled() -> bool:
+    return _registered_autostart().casefold() == _autostart_cmd().casefold()
 
 
 def _autostart_cmd() -> str:
-    """开机自启命令：通过 wisland.vbs 启动（它会选用不带控制台的 pythonw，不会弹出终端窗口）。"""
+    pyw = ROOT / "runtime" / "pythonw.exe"
+    if pyw.is_file():
+        return f'"{pyw}" -B "{ROOT / "run.pyw"}"'
     wscript = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "wscript.exe")
     return f'"{wscript}" "{ROOT / "wisland.vbs"}"'
 
@@ -86,12 +91,9 @@ def _autostart_cmd() -> str:
 def fix_autostart():
     """旧版本直接用 .venv/Scripts/pythonw.exe 自启：在 uv 创建的环境里会弹出终端窗口，
     关掉窗口灵动岛也会退出。检测到旧的命令就改成通过 wisland.vbs 启动。"""
-    try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
-            cur, _ = winreg.QueryValueEx(k, "wisland")
-    except OSError:
-        return
-    if cur != _autostart_cmd():
+    cur = _registered_autostart().casefold()
+    old_python = str(ROOT / ".venv" / "Scripts" / "pythonw.exe").casefold()
+    if old_python in cur and str(ROOT / "run.pyw").casefold() in cur:
         try:
             set_autostart(True)
         except OSError:
@@ -102,7 +104,11 @@ def set_autostart(on: bool):
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
         if on:
             winreg.SetValueEx(k, "wisland", 0, winreg.REG_SZ, _autostart_cmd())
-        else:
+        elif _registered_autostart():
+            # 不能只判断 autostart_enabled()：它要求注册的命令与当前版本一致。
+            # 从安装版换成源码版（或反过来）之后，注册项指向旧路径、autostart_enabled()
+            # 返回 False，菜单显示「未勾选」，可开机时那条旧命令照样会跑。
+            # 只要注册项还在，关掉就该删掉它。
             try:
                 winreg.DeleteValue(k, "wisland")
             except OSError:
@@ -299,6 +305,7 @@ def main():
     from .ui.pages.info import StocksPage, WeatherPage
     from .ui.pages.system import ControlsPage, close_on_outside_click, menu_mark, styled_menu
     from .ui.pages.tools import ClipboardPage, TranslatePage
+    from .ui.pages.usage import UsagePage
     from .ui.theme import KIND_COLORS, THEME_NAMES, G, theme
     from .ui.widgets import glyph_pixmap
 
@@ -330,7 +337,7 @@ def main():
     ctx.island = None
 
     pages = [HomePage(ctx), MessagesPage(ctx), StocksPage(ctx), WeatherPage(ctx), ControlsPage(ctx),
-             ClipboardPage(ctx), TranslatePage(ctx)]
+             ClipboardPage(ctx), TranslatePage(ctx), UsagePage(ctx)]
     ctx.pages = {p.key: p for p in pages}
     P = ctx.pages
 
@@ -547,8 +554,28 @@ def main():
     island.hotkey.connect(on_hotkey)
 
     # ---------------- 菜单 / 托盘 ----------------
+    def apply_pages():
+        island.refresh_pages()
+        if "stock" in island.nav.keys():
+            ctx.stocks.start()
+        else:
+            ctx.stocks.stop()
+
+    def set_page_enabled(key, enabled):
+        hidden = list(cfg.get("island.hidden_pages") or [])
+        if enabled:
+            hidden = [k for k in hidden if k != key]
+        elif key not in hidden:
+            hidden.append(key)
+        cfg.set("island.hidden_pages", hidden)
+        if key == "stock":
+            apply_pages()
+        else:
+            island.refresh_pages()
+
     def reload_cfg():
         cfg.load()
+        apply_pages()
         theme.set_mode(cfg.get("island.theme", "auto"))
         island.register_hotkeys()
         P["home"].build_launcher()
@@ -557,6 +584,13 @@ def main():
 
     def build_menu(menu: QtWidgets.QMenu):
         menu.setToolTipsVisible(True)
+        page_menu = menu.addMenu("显示页面")
+        for page in pages:
+            if page.key != "home":
+                action = page_menu.addAction(page.title)
+                action.setCheckable(True)
+                action.setChecked(page.key in island.nav.keys())
+                action.triggered.connect(lambda checked, k=page.key: set_page_enabled(k, checked))
         menu.addAction("编辑配置 config.json").triggered.connect(lambda: os.startfile(str(CONFIG_PATH)))  # noqa: S606
         menu.addAction("重新加载配置").triggered.connect(reload_cfg)
         tm = menu.addMenu("主题")
@@ -574,6 +608,10 @@ def main():
         # 未勾选项用与 "✓  " 等宽的空白，三行文字才左对齐（等数量的半角空格对不齐）
         pm.addAction(menu_mark(pm, False) + "重置").triggered.connect(island.reset_position)
         pm.addAction(menu_mark(pm, False) + "居中").triggered.connect(island.center_position)
+        a = menu.addAction("收起时显示极简细边")
+        a.setCheckable(True)
+        a.setChecked(island.edge_strip)
+        a.triggered.connect(island.set_edge_strip)
         a = menu.addAction(("✓  " if island.passthrough() else "    ") + "可穿透")
         a.triggered.connect(lambda: island.set_passthrough(not island.passthrough()))
         a = menu.addAction(("✓  " if island.capture_visible() else "    ") + "参与截图")
@@ -649,7 +687,30 @@ def main():
     # 托盘菜单同样不抢焦点，得手动挂「点外面就关闭」，否则点别处菜单不会消失
     close_on_outside_click(tmenu)
 
-    def tray_show():
+    def foreground_island():
+        island.set_fullscreen_hidden(False)
+        island.showNormal()
+        island.expand()
+        island.raise_()
+        island.request_focus()
+
+    def build_apps_menu(menu):
+        import psutil
+        menu.clear()
+        windows = ctx.windows.list_windows()
+        for window in windows:
+            action = menu.addAction(window["title"].replace("&", "&&"))
+            action.triggered.connect(lambda _, h=window["hwnd"]: ctx.windows.activate(h))
+        visible = {w["exe"].lower() for w in windows}
+        running = {(p.info["name"] or "").lower() for p in psutil.process_iter(["name"])}
+        for exe in cfg.get("apps.restore_hotkey") or {}:
+            if exe.lower() in running - visible:
+                action = menu.addAction(exe)
+                action.triggered.connect(lambda _, e=exe: ctx.windows.restore_running(e))
+        if not menu.actions():
+            menu.addAction("没有可唤醒的窗口").setEnabled(False)
+
+    def build_tray_menu():
         # 托盘菜单和右键菜单共用 build_menu，同一时刻也只留一个
         cur = menu_state["cur"]
         if cur is not None:
@@ -657,9 +718,13 @@ def main():
             cur.close()
             cur.deleteLater()
         tmenu.clear()
-        tmenu.addAction("展开 / 收起").triggered.connect(island.toggle)
+        tmenu.addAction("唤醒灵动岛").triggered.connect(foreground_island)
+        tmenu.addAction("展开 / 收起").triggered.connect(lambda: island.toggle())
+        apps_menu = tmenu.addMenu("唤醒应用窗口")
+        apps_menu.aboutToShow.connect(lambda: build_apps_menu(apps_menu))
         build_menu(tmenu)
-    tmenu.aboutToShow.connect(tray_show)
+
+    tmenu.aboutToShow.connect(build_tray_menu)
     tray.setContextMenu(tmenu)
     tray.activated.connect(lambda r: island.toggle() if r == QtWidgets.QSystemTrayIcon.ActivationReason.Trigger else None)
     tray.show()
@@ -740,7 +805,7 @@ def main():
             app.quit()
     _self_timer = QtCore.QTimer(app, interval=2000, timeout=_watch_self)
     _self_timer.start()
-    for s in (ctx.media, ctx.audio, ctx.brightness, ctx.radio, ctx.windows, ctx.notify, ctx.stocks,
+    for s in (ctx.media, ctx.audio, ctx.brightness, ctx.radio, ctx.windows, ctx.notify,
               ctx.weather, ctx.clash, ctx.translate, ctx.clipboard, ctx.mailcheck, ctx.learn,
               ctx.agentwatch):
         try:
@@ -748,6 +813,8 @@ def main():
                 s.start()
         except Exception:  # noqa: BLE001
             traceback.print_exc()
+    if "stock" in island.nav.keys():
+        ctx.stocks.start()
     fs_timer.start()
 
     def shutdown():
